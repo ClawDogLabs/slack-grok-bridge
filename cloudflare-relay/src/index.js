@@ -561,15 +561,50 @@ async function forwardWatched(env, c, e) {
   }
 }
 
-/** Bot-to-bot loop cap: ignore an allow-listed bot once it has posted BOT_REPLY_CAP messages in this thread. */
+/** Human thread post: no bot_id and not subtype bot_message. */
+export function isHumanThreadPost(m) {
+  return !!m && !m.bot_id && m.subtype !== "bot_message";
+}
+
+/**
+ * Count this bot's messages after the most recent human message.
+ * Messages after eventTs (when provided) are ignored so later traffic cannot change the cap.
+ */
+export function botRepliesSinceLastHuman(messages, botId, eventTs) {
+  const rows = Array.isArray(messages) ? messages.slice() : [];
+  rows.sort((a, b) => Number(a?.ts) - Number(b?.ts));
+  const cutoff = eventTs != null && eventTs !== "" ? Number(eventTs) : Infinity;
+  let lastHuman = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const m = rows[i];
+    if (cutoff !== Infinity && Number(m?.ts) > cutoff) break;
+    if (isHumanThreadPost(m)) lastHuman = i;
+  }
+  let n = 0;
+  for (let i = lastHuman + 1; i < rows.length; i++) {
+    const m = rows[i];
+    if (cutoff !== Infinity && Number(m?.ts) > cutoff) break;
+    if (m?.bot_id && m.bot_id === botId) n++;
+  }
+  return n;
+}
+
+/** Bot-to-bot loop cap: ignore an allow-listed bot once it has posted BOT_REPLY_CAP messages in this thread since the most recent human message. */
 async function botCapReached(env, c, e) {
   if (!e.bot_id && e.subtype !== "bot_message") return false; // humans are never capped
   const ts = e.thread_ts || e.ts;
   if (!e.thread_ts) return false; // first top-level bot message always allowed
   const r = await slackApi(env, "conversations.replies", { channel: e.channel, ts, limit: "200" }, { get: true }).catch(() => null);
-  if (!r?.ok) return true; // fail closed for bots
-  const n = (r.messages || []).filter((m) => m.bot_id && m.bot_id === e.bot_id).length;
-  return n > c.botReplyCap;
+  if (!r?.ok) {
+    log("debug: bot reply cap drop", e.bot_id || "no-bot-id", e.channel, e.thread_ts, "replies_unavailable fail-closed");
+    return true; // fail closed for bots
+  }
+  const n = botRepliesSinceLastHuman(r.messages || [], e.bot_id, e.ts);
+  if (n > c.botReplyCap) {
+    log("debug: bot reply cap drop", e.bot_id || "no-bot-id", e.channel, e.thread_ts, "count", n, "cap", c.botReplyCap);
+    return true;
+  }
+  return false;
 }
 
 async function welcome(env, c, e) {
@@ -1184,7 +1219,6 @@ async function handle(env, c, e, action) {
   if (isSilentEvent(env, e)) return;
   if (action === "welcome") return welcome(env, c, e);
   if (action === "wake_mention" && await botCapReached(env, c, e)) {
-    log("bot reply cap reached; ignoring", e.bot_id, e.channel, e.thread_ts);
     return;
   }
   const event = { ...e, channel_type: await resolveChannelType(env, e) };
